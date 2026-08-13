@@ -22,6 +22,8 @@ static const int PAGE_SIZE = 4096;
 static const int KEY_SIZE = 68; // 64 (index) + 4 (value)
 static const int MAX_KEYS_LEAF = 59;       // split when a leaf reaches 60
 static const int MAX_KEYS_INTERNAL = 55;   // split when an internal node reaches 56
+static const int MIN_LEAF = 29;            // underflow when a leaf has < 29 keys
+static const int MIN_INTERNAL = 27;        // underflow when an internal node has < 27 keys
 static const char* DB_FILE = "bpt.db";
 
 struct Key {
@@ -67,8 +69,17 @@ static char** pages = nullptr; // dynamic array of page pointers
 static int pages_cap = 0;
 static int pages_cnt = 0;
 static int root = 0; // 0 == empty tree
+static int free_head = 0; // head of free page list (page ids)
 
 static int new_page(int is_leaf) {
+    if (free_head != 0) {
+        int pid = free_head;
+        int32_t nxt; memcpy(&nxt, pages[pid], 4);
+        free_head = nxt;
+        memset(pages[pid], 0, PAGE_SIZE);
+        pages[pid][0] = (uint8_t)is_leaf;
+        return pid;
+    }
     if (pages_cnt >= pages_cap) {
         int nc = pages_cap ? pages_cap * 2 : 64;
         char** np = (char**)realloc(pages, nc * sizeof(char*));
@@ -80,6 +91,12 @@ static int new_page(int is_leaf) {
     p[0] = (uint8_t)is_leaf;
     pages[pages_cnt] = p;
     return pages_cnt++;
+}
+
+static void free_page(int pid) {
+    int32_t nxt = (int32_t)free_head;
+    memcpy(pages[pid], &nxt, 4);
+    free_head = pid;
 }
 
 static void init_empty() {
@@ -128,6 +145,7 @@ static void load() {
         return;
     }
     memcpy(&root, sb + 4, 4);
+    memcpy(&free_head, sb + 12, 4);
 }
 
 static void flush() {
@@ -137,6 +155,7 @@ static void flush() {
     memcpy(sb + 4, &root, 4);
     int np = pages_cnt;
     memcpy(sb + 8, &np, 4);
+    memcpy(sb + 12, &free_head, 4);
     for (int i = 0; i < pages_cnt; i++) {
         pwrite(fd, pages[i], PAGE_SIZE, (off_t)i * PAGE_SIZE);
     }
@@ -245,11 +264,124 @@ static void insert_key(const Key& key) {
 }
 
 // ---------------- delete ----------------
-// Simple deletion: remove the key from its leaf. The B+ tree routing invariant
-// (every key in a subtree respects the separators) is preserved by deletion and
-// by our split logic, so no rebalancing or separator updates are needed for
-// correctness. Underfull/empty leaves remain valid for all operations.
-static void delete_rec(int pid, const Key& key) {
+// Full B+ tree deletion with rebalancing (borrow from sibling, then merge).
+// When a node underflows, its parent rebalances it; the leaf linked list is
+// kept consistent by always merging the right sibling into the left one (so the
+// left node keeps its chain position and only its next pointer changes).
+static void rebalance(int pid, int i) {
+    char* p = pages[pid];
+    int n = page_num_keys(p); // n keys, n+1 children (0..n)
+    int child = internal_child_at(p, i);
+    char* cp = pages[child];
+    bool child_leaf = page_is_leaf(cp);
+    int cn = page_num_keys(cp);
+    int lsib = (i > 0) ? internal_child_at(p, i - 1) : -1;
+    int rsib = (i < n) ? internal_child_at(p, i + 1) : -1;
+    bool lsib_leaf = (lsib >= 0) ? page_is_leaf(pages[lsib]) : false;
+    bool rsib_leaf = (rsib >= 0) ? page_is_leaf(pages[rsib]) : false;
+    int min_k = child_leaf ? MIN_LEAF : MIN_INTERNAL;
+
+    // ---- borrow from left sibling ----
+    if (lsib >= 0 && child_leaf == lsib_leaf) {
+        int ln = page_num_keys(pages[lsib]);
+        if (ln > min_k) {
+            if (child_leaf) {
+                char* lp = pages[lsib];
+                for (int j = cn; j > 0; j--) *leaf_key(cp, j) = *leaf_key(cp, j - 1);
+                *leaf_key(cp, 0) = *leaf_key(lp, ln - 1);
+                page_set_num_keys(cp, cn + 1);
+                page_set_num_keys(lp, ln - 1);
+                *internal_key(p, i - 1) = *leaf_key(cp, 0);
+            } else {
+                char* lp = pages[lsib];
+                Key sep = *internal_key(p, i - 1);
+                Key upSep = *internal_key(lp, ln - 1);
+                int lsibLastChild = internal_child_at(lp, ln);
+                for (int j = cn; j > 0; j--) *internal_key(cp, j) = *internal_key(cp, j - 1);
+                *internal_key(cp, 0) = sep;
+                for (int j = cn + 1; j > 0; j--)
+                    internal_set_child_at(cp, j, internal_child_at(cp, j - 1));
+                internal_set_child_at(cp, 0, lsibLastChild);
+                page_set_num_keys(cp, cn + 1);
+                page_set_num_keys(lp, ln - 1);
+                *internal_key(p, i - 1) = upSep;
+            }
+            return;
+        }
+    }
+    // ---- borrow from right sibling ----
+    if (rsib >= 0 && child_leaf == rsib_leaf) {
+        int rn = page_num_keys(pages[rsib]);
+        if (rn > min_k) {
+            if (child_leaf) {
+                char* rp = pages[rsib];
+                *leaf_key(cp, cn) = *leaf_key(rp, 0);
+                page_set_num_keys(cp, cn + 1);
+                for (int j = 0; j < rn - 1; j++) *leaf_key(rp, j) = *leaf_key(rp, j + 1);
+                page_set_num_keys(rp, rn - 1);
+                *internal_key(p, i) = *leaf_key(rp, 0);
+            } else {
+                char* rp = pages[rsib];
+                Key sep = *internal_key(p, i);
+                Key rsibFirstKey = *internal_key(rp, 0);
+                int rsibFirstChild = internal_child_at(rp, 0);
+                *internal_key(cp, cn) = sep;
+                internal_set_child_at(cp, cn + 1, rsibFirstChild);
+                page_set_num_keys(cp, cn + 1);
+                for (int j = 0; j < rn - 1; j++) *internal_key(rp, j) = *internal_key(rp, j + 1);
+                for (int j = 0; j < rn; j++)
+                    internal_set_child_at(rp, j, internal_child_at(rp, j + 1));
+                page_set_num_keys(rp, rn - 1);
+                *internal_key(p, i) = rsibFirstKey;
+            }
+            return;
+        }
+    }
+    // ---- merge (always merge right sibling into the left node) ----
+    if (lsib >= 0 && child_leaf == lsib_leaf) {
+        // merge cp (child i, right) into lsib (left)
+        char* lp = pages[lsib];
+        int ln = page_num_keys(lp);
+        if (child_leaf) {
+            for (int j = 0; j < cn; j++) *leaf_key(lp, ln + j) = *leaf_key(cp, j);
+            page_set_num_keys(lp, ln + cn);
+            page_set_next_leaf(lp, page_next_leaf(cp));
+        } else {
+            Key mid = *internal_key(p, i - 1);
+            *internal_key(lp, ln) = mid;
+            for (int j = 0; j < cn; j++) *internal_key(lp, ln + 1 + j) = *internal_key(cp, j);
+            for (int j = 0; j <= cn; j++)
+                internal_set_child_at(lp, ln + 1 + j, internal_child_at(cp, j));
+            page_set_num_keys(lp, ln + 1 + cn);
+        }
+        for (int j = i - 1; j < n - 1; j++) *internal_key(p, j) = *internal_key(p, j + 1);
+        for (int j = i; j < n; j++) internal_set_child_at(p, j, internal_child_at(p, j + 1));
+        page_set_num_keys(p, n - 1);
+        free_page(child);
+    } else if (rsib >= 0 && child_leaf == rsib_leaf) {
+        // merge rp (right sibling) into cp (left, child i)
+        char* rp = pages[rsib];
+        int rn = page_num_keys(rp);
+        if (child_leaf) {
+            for (int j = 0; j < rn; j++) *leaf_key(cp, cn + j) = *leaf_key(rp, j);
+            page_set_num_keys(cp, cn + rn);
+            page_set_next_leaf(cp, page_next_leaf(rp));
+        } else {
+            Key mid = *internal_key(p, i);
+            for (int j = 0; j < rn; j++) *internal_key(cp, cn + 1 + j) = *internal_key(rp, j);
+            for (int j = 0; j <= rn; j++)
+                internal_set_child_at(cp, cn + 1 + j, internal_child_at(rp, j));
+            *internal_key(cp, cn) = mid;
+            page_set_num_keys(cp, cn + 1 + rn);
+        }
+        for (int j = i; j < n - 1; j++) *internal_key(p, j) = *internal_key(p, j + 1);
+        for (int j = i + 1; j < n; j++) internal_set_child_at(p, j, internal_child_at(p, j + 1));
+        page_set_num_keys(p, n - 1);
+        free_page(rsib);
+    }
+}
+
+static bool delete_rec(int pid, const Key& key) {
     char* p = pages[pid];
     if (page_is_leaf(p)) {
         int n = page_num_keys(p);
@@ -259,7 +391,7 @@ static void delete_rec(int pid, const Key& key) {
             for (int i = pos; i < n - 1; i++) *leaf_key(p, i) = *leaf_key(p, i + 1);
             page_set_num_keys(p, n - 1);
         }
-        return;
+        return page_num_keys(p) < MIN_LEAF;
     }
     int n = page_num_keys(p);
     int i = 0;
@@ -269,12 +401,21 @@ static void delete_rec(int pid, const Key& key) {
         fprintf(stderr, "BADCHILD delete pid=%d i=%d n=%d ci=%d cnt=%d\n", pid, i, n, ci, pages_cnt);
         exit(3);
     }
-    delete_rec(ci, key);
+    bool under = delete_rec(ci, key);
+    if (under) rebalance(pid, i);
+    return page_num_keys(p) < MIN_INTERNAL;
 }
 
 static void delete_key(const Key& key) {
     if (root == 0) return;
     delete_rec(root, key);
+    if (!page_is_leaf(pages[root])) {
+        if (page_num_keys(pages[root]) == 0) {
+            int old = root;
+            root = internal_child_at(pages[root], 0);
+            free_page(old);
+        }
+    }
 }
 
 // ---------------- find ----------------
